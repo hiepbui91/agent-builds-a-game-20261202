@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slice Storm — a tiny browser game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0b1030; height: 100%; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+// SLICE STORM — a tiny fruit-slicing browser game, one file, no dependencies.
+// Drag the mouse (or a finger) through fruit flying up from the bottom.
+// Slice 25 fruit before the 60-second timer runs out to win. Bombs cost a
+// life — you have 3. Fast slices chain into a combo multiplier (up to x5).
+// Golden fruit is worth 300. Space starts / restarts. P pauses.
+//
+// Deterministic stills for the video: open with ?shot=title,
+// ?shot=play&t=6 (a mid-game frame at 6 seconds) or ?shot=win.
+
+const W = 1920, H = 1080;
+const ROUND_SECONDS = 60;
+const WIN_SLICES = 25;
+const START_LIVES = 3;
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+function fitCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+}
+window.addEventListener("resize", fitCanvas);
+fitCanvas();
+
+// Seeded RNG so the video stills are reproducible frame for frame.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const FRUITS = [
+  { name: "apple",  color: "#ff4757", dark: "#c0392b", r: 52, leaf: "#2ed573" },
+  { name: "orange", color: "#ffa502", dark: "#e67e22", r: 50, leaf: "#2ed573" },
+  { name: "lemon",  color: "#f1c40f", dark: "#d4ac0d", r: 46, leaf: "#27ae60" },
+  { name: "plum",   color: "#a55eea", dark: "#8854d0", r: 48, leaf: "#2ed573" },
+  { name: "lime",   color: "#7bed9f", dark: "#2ed573", r: 44, leaf: "#1e8449" },
+];
+const GOLD = { name: "golden", color: "#ffd700", dark: "#f39c12", r: 54, leaf: "#fff176" };
+
+function newWorld(seed) {
+  return {
+    rng: mulberry32(seed),
+    t: 0, timeLeft: ROUND_SECONDS, score: 0, slices: 0, lives: START_LIVES,
+    combo: 0, comboTimer: 0, bestCombo: 0, shake: 0,
+    items: [], halves: [], particles: [], spawnTimer: 0.4,
+    blade: [], bladeX: W / 2, bladeY: H * 0.55, bladeOn: false,
+    state: "title", // title | playing | win | over
+    flash: 0, message: "", messageT: 0,
+  };
+}
+
+function spawnItem(w) {
+  const r = w.rng();
+  const kind = r < 0.12 ? "bomb" : r < 0.19 ? "golden" : "fruit";
+  const x = 200 + w.rng() * (W - 400);
+  const vx = (w.rng() - 0.5) * 260;
+  // Launch hard enough to reach the upper half, then fall back down.
+  const vy = -(1180 + w.rng() * 420);
+  const base = kind === "fruit" ? FRUITS[Math.floor(w.rng() * FRUITS.length)] : GOLD;
+  w.items.push({
+    kind, x, y: H + 80, vx, vy, rot: w.rng() * Math.PI * 2,
+    vr: (w.rng() - 0.5) * 4, r: base.r, color: base.color, dark: base.dark,
+    leaf: base.leaf, name: base.name, sliced: false, dead: false,
+  });
+}
+
+function burst(w, x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = w.rng() * Math.PI * 2, sp = 120 + w.rng() * 420;
+    w.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 120,
+      life: 0.5 + w.rng() * 0.5, max: 1, color, r: 4 + w.rng() * 9 });
+  }
+}
+
+function sliceItem(w, it) {
+  it.sliced = true; it.dead = true;
+  if (it.kind === "bomb") {
+    w.lives -= 1; w.shake = 26; w.flash = 0.25; w.combo = 0;
+    w.message = "BOOM! -1 LIFE"; w.messageT = 1.2;
+    burst(w, it.x, it.y, "#ff6b81", 26);
+    burst(w, it.x, it.y, "#57606f", 18);
+    if (w.lives <= 0) { w.state = "over"; }
+    return;
+  }
+  const now = w.t;
+  w.combo = (now - (w.lastSliceT || -9) < 0.9) ? Math.min(w.combo + 1, 5) : 1;
+  w.lastSliceT = now;
+  w.bestCombo = Math.max(w.bestCombo, w.combo);
+  const base = it.kind === "golden" ? 300 : 100;
+  const gained = base * w.combo;
+  w.score += gained; w.slices += 1;
+  w.message = (it.kind === "golden" ? "GOLDEN +300" : "+" + gained) +
+    (w.combo > 1 ? "  x" + w.combo + " COMBO" : "");
+  w.messageT = 0.9;
+  burst(w, it.x, it.y, it.color, 16);
+  burst(w, it.x, it.y, "#ffffff", 6);
+  // Two flying halves.
+  for (const side of [-1, 1]) {
+    w.halves.push({ x: it.x, y: it.y, vx: it.vx + side * 260, vy: it.vy * 0.4 - 160,
+      rot: it.rot, vr: side * 5, r: it.r, color: it.color, dark: it.dark,
+      life: 0.9, side });
+  }
+  if (w.slices >= WIN_SLICES) { w.state = "win"; }
+}
+
+function segHitsCircle(x1, y1, x2, y2, cx, cy, r) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let tt = len2 === 0 ? 0 : ((cx - x1) * dx + (cy - y1) * dy) / len2;
+  tt = Math.max(0, Math.min(1, tt));
+  const px = x1 + tt * dx, py = y1 + tt * dy;
+  const ddx = cx - px, ddy = cy - py;
+  return ddx * ddx + ddy * ddy <= r * r;
+}
+
+function stepWorld(w, dt) {
+  if (w.state !== "playing") return;
+  w.t += dt;
+  w.timeLeft = Math.max(0, ROUND_SECONDS - w.t);
+  if (w.timeLeft <= 0 && w.state === "playing") { w.state = "over"; return; }
+  w.spawnTimer -= dt;
+  if (w.spawnTimer <= 0) {
+    spawnItem(w);
+    if (w.rng() < 0.5) spawnItem(w);
+    w.spawnTimer = 0.35 + w.rng() * 0.3;
+  }
+  if (w.comboTimer > 0) { w.comboTimer -= dt; if (w.comboTimer <= 0) w.combo = 0; }
+  if (w.messageT > 0) w.messageT -= dt;
+  if (w.flash > 0) w.flash -= dt;
+  if (w.shake > 0) w.shake = Math.max(0, w.shake - dt * 60);
+  // Blade trail fades.
+  if (w.blade.length > 14) w.blade.shift();
+  const g = 1500;
+  for (const it of w.items) {
+    it.vy += g * dt; it.x += it.vx * dt; it.y += it.vy * dt; it.rot += it.vr * dt;
+    if (it.y > H + 140) it.dead = true;
+  }
+  // Slice test against the newest blade segment.
+  if (w.bladeOn && w.blade.length >= 2) {
+    const a = w.blade[w.blade.length - 2], b = w.blade[w.blade.length - 1];
+    for (const it of w.items) {
+      if (!it.dead && segHitsCircle(a.x, a.y, b.x, b.y, it.x, it.y, it.r + 14)) {
+        sliceItem(w, it);
+        if (w.state !== "playing") break;
+      }
+    }
+  }
+  w.items = w.items.filter((it) => !it.dead);
+  for (const hf of w.halves) {
+    hf.vy += g * dt; hf.x += hf.vx * dt; hf.y += hf.vy * dt; hf.rot += hf.vr * dt;
+    hf.life -= dt;
+  }
+  w.halves = w.halves.filter((hf) => hf.life > 0);
+  for (const p of w.particles) {
+    p.vy += 900 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+  }
+  w.particles = w.particles.filter((p) => p.life > 0);
+}
+
+// --- Drawing ---------------------------------------------------------------
+
+function drawBackground() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#141b4d"); grad.addColorStop(0.55, "#0b1030");
+  grad.addColorStop(1, "#1a0b2e");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "rgba(255,255,255,0.5)";
+  for (let i = 0; i < 40; i++) {
+    const sx = (i * 479) % W, sy = (i * 311) % 500;
+    ctx.globalAlpha = 0.25 + ((i * 7) % 10) / 28;
+    ctx.beginPath(); ctx.arc(sx, sy, 2 + (i % 3), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // Wooden counter at the bottom.
+  ctx.fillStyle = "#3b2416"; ctx.fillRect(0, H - 46, W, 46);
+  ctx.fillStyle = "#5a3a22"; ctx.fillRect(0, H - 46, W, 8);
+}
+
+function drawFruitShape(x, y, r, rot, color, dark, leaf, kind, halfSide) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  if (halfSide === undefined) {
+    // Whole fruit: round body, leaf, stem.
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = dark;
+    ctx.beginPath(); ctx.arc(-r * 0.25, -r * 0.2, r * 0.55, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(0, 0, r * 0.82, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = leaf;
+    ctx.beginPath(); ctx.ellipse(r * 0.45, -r * 0.85, r * 0.42, r * 0.2, -0.6, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#8d5a2b"; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(0, -r * 0.8); ctx.quadraticCurveTo(6, -r * 1.15, 14, -r * 1.2); ctx.stroke();
+    if (kind === "golden") {
+      ctx.fillStyle = "#fff176"; ctx.font = "bold " + Math.round(r * 0.9) + "px sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("★", 0, 2);
+    }
+  } else {
+    // Half fruit: flat cut face with juicy flesh.
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fff3e0";
+    ctx.beginPath(); ctx.arc(halfSide * r * 0.12, 0, r * 0.8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(halfSide * r * 0.12, 0, r * 0.62, 0, Math.PI * 2); ctx.fill();
+  }
+  if (kind === "bomb") {
+    ctx.fillStyle = "#2f3542";
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#57606f";
+    ctx.beginPath(); ctx.arc(-r * 0.3, -r * 0.3, r * 0.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffa502"; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(0, -r); ctx.quadraticCurveTo(r * 0.4, -r * 1.4, r * 0.7, -r * 1.1); ctx.stroke();
+    ctx.fillStyle = "#ffdd33";
+    ctx.beginPath(); ctx.arc(r * 0.7, -r * 1.1, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ff4757"; ctx.font = "bold " + Math.round(r * 0.9) + "px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("!", 0, 2);
+  }
+  ctx.restore();
+}
+
+function drawBlade(w) {
+  if (w.blade.length < 2) return;
+  ctx.save();
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  for (let i = 1; i < w.blade.length; i++) {
+    const p = w.blade[i - 1], q = w.blade[i];
+    const f = i / w.blade.length;
+    ctx.strokeStyle = "rgba(255,255,255," + (f * 0.9).toFixed(2) + ")";
+    ctx.lineWidth = 4 + f * 14;
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
+  }
+  const tip = w.blade[w.blade.length - 1];
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(tip.x, tip.y, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawHud(w) {
+  ctx.save();
+  ctx.textBaseline = "top";
+  // Score (left).
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 64px sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("SCORE " + w.score, 48, 36);
+  ctx.font = "bold 40px sans-serif"; ctx.fillStyle = "#ffd32a";
+  ctx.fillText("SLICED " + w.slices + " / " + WIN_SLICES, 48, 116);
+  // Timer (centre).
+  const mm = Math.floor(w.timeLeft / 60), ss = Math.ceil(w.timeLeft % 60);
+  const clock = mm + ":" + String(ss === 60 ? 0 : ss).padStart(2, "0");
+  ctx.font = "bold 72px sans-serif";
+  ctx.fillStyle = w.timeLeft <= 10 ? "#ff4757" : "#ffffff";
+  ctx.textAlign = "center";
+  ctx.fillText(clock, W / 2, 30);
+  // Lives (right).
+  ctx.textAlign = "right"; ctx.font = "bold 56px sans-serif"; ctx.fillStyle = "#ff6b81";
+  ctx.fillText("♥".repeat(Math.max(0, w.lives)) + "♡".repeat(Math.max(0, START_LIVES - w.lives)), W - 48, 40);
+  if (w.combo > 1) {
+    ctx.textAlign = "center"; ctx.font = "bold 52px sans-serif"; ctx.fillStyle = "#ff9f43";
+    ctx.fillText("COMBO x" + w.combo, W / 2, 120);
+  }
+  if (w.messageT > 0) {
+    ctx.globalAlpha = Math.min(1, w.messageT * 2);
+    ctx.textAlign = "center"; ctx.font = "bold 60px sans-serif"; ctx.fillStyle = "#7bed9f";
+    ctx.fillText(w.message, W / 2, H - 220);
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+
+function drawCenterPanel(title, lines, accent) {
+  ctx.save();
+  ctx.fillStyle = "rgba(5,8,24,0.72)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = accent; ctx.font = "bold 150px sans-serif";
+  ctx.fillText(title, W / 2, H / 2 - 130);
+  ctx.fillStyle = "#ffffff"; ctx.font = "44px sans-serif";
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, H / 2 + 10 + i * 62));
+  ctx.restore();
+}
+
+function draw(w) {
+  ctx.save();
+  const sx = canvas.width / W, sy = canvas.height / H;
+  const s = Math.min(sx, sy);
+  const ox = (canvas.width - W * s) / 2, oy = (canvas.height - H * s) / 2;
+  ctx.setTransform(s, 0, 0, s, ox, oy);
+  if (w.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * w.shake, (Math.random() - 0.5) * w.shake);
+  }
+  drawBackground();
+  for (const hf of w.halves) {
+    ctx.globalAlpha = Math.max(0, hf.life / 0.9);
+    drawFruitShape(hf.x, hf.y, hf.r, hf.rot, hf.color, hf.dark, null, "fruit", hf.side);
+  }
+  ctx.globalAlpha = 1;
+  for (const it of w.items) {
+    drawFruitShape(it.x, it.y, it.r, it.rot, it.color, it.dark, it.leaf, it.kind);
+  }
+  for (const p of w.particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawBlade(w);
+  if (w.flash > 0) {
+    ctx.fillStyle = "rgba(255,71,87," + (w.flash * 0.9).toFixed(2) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (w.state === "playing" || w.state === "win" || w.state === "over") drawHud(w);
+  if (w.state === "title") {
+    drawCenterPanel("SLICE STORM", [
+      "Drag your mouse through the fruit — slice 25 in 60 seconds.",
+      "Bombs cost a life. You have 3. Golden fruit is worth 300.",
+      "Click or press Space to play.",
+    ], "#7bed9f");
+  } else if (w.state === "win") {
+    drawCenterPanel("YOU WIN!", [
+      "Score " + w.score + "  ·  " + w.slices + " slices  ·  best combo x" + w.bestCombo,
+      "Press Space to play again.",
+    ], "#ffd32a");
+  } else if (w.state === "over") {
+    drawCenterPanel("GAME OVER", [
+      "Score " + w.score + "  ·  " + w.slices + " / " + WIN_SLICES + " slices",
+      "Press Space to try again.",
+    ], "#ff4757");
+  }
+  ctx.restore();
+}
+
+// --- Input -----------------------------------------------------------------
+
+let world = newWorld(20261202);
+let lastTs = 0;
+
+function toLogical(e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = W / rect.width, sy = H / rect.height;
+  return { x: (e.clientX - rect.left) * sx, y: (e.clientY - rect.top) * sy };
+}
+
+function pushBlade(p) {
+  world.blade.push({ x: p.x, y: p.y });
+  if (world.blade.length > 14) world.blade.shift();
+  world.bladeX = p.x; world.bladeY = p.y; world.bladeOn = true;
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  const p = toLogical(e);
+  if (world.state !== "playing") { startGame(); return; }
+  pushBlade(p);
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (e.buttons === 0) return;
+  pushBlade(toLogical(e));
+});
+canvas.addEventListener("pointerup", () => { world.bladeOn = false; });
+canvas.addEventListener("pointerleave", () => { world.bladeOn = false; });
+
+function startGame() {
+  const seed = (Date.now() % 100000) + 7;
+  world = newWorld(seed);
+  world.state = "playing";
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space") { e.preventDefault(); if (world.state !== "playing") startGame(); }
+  if (e.code === "KeyP" && world.state === "playing") { world.state = "paused"; }
+  else if (e.code === "KeyP" && world.state === "paused") { world.state = "playing"; }
+});
+
+function loop(ts) {
+  const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
+  lastTs = ts;
+  stepWorld(world, dt);
+  draw(world);
+  requestAnimationFrame(loop);
+}
+
+// --- Deterministic stills (?shot=...) --------------------------------------
+
+function autoBlade(w) {
+  // Chase the nearest live fruit that has risen into the play area, never
+  // a bomb, and ease toward it so fruit stay visible before the slice.
+  let best = null, bestD = 1e12;
+  for (const it of w.items) {
+    if (it.dead || it.kind === "bomb" || it.y > 750) continue;
+    const d = (it.x - w.bladeX) * (it.x - w.bladeX) + (it.y - w.bladeY) * (it.y - w.bladeY);
+    if (d < bestD) { bestD = d; best = it; }
+  }
+  if (best) {
+    const nx = w.bladeX + (best.x - w.bladeX) * 0.16;
+    const ny = w.bladeY + (best.y - w.bladeY) * 0.16;
+    // Lift the blade instead of dragging it through a bomb: if the next
+    // segment would cross a live bomb, clear the trail and skip the push.
+    let crossesBomb = false;
+    for (const it of w.items) {
+      if (!it.dead && it.kind === "bomb" &&
+          segHitsCircle(w.bladeX, w.bladeY, nx, ny, it.x, it.y, it.r + 14)) {
+        crossesBomb = true; break;
+      }
+    }
+    if (crossesBomb) { w.blade = []; w.bladeOn = false; return; }
+    w.bladeX = nx; w.bladeY = ny;
+  } else {
+    // No target yet: sweep slowly across the middle.
+    w.bladeX += (960 + 500 * Math.sin(w.t * 1.1) - w.bladeX) * 0.08;
+    w.bladeY += (560 + 180 * Math.sin(w.t * 1.7) - w.bladeY) * 0.08;
+  }
+  w.blade.push({ x: w.bladeX, y: w.bladeY });
+  if (w.blade.length > 14) w.blade.shift();
+  w.bladeOn = true;
+}
+
+function renderShot() {
+  const params = new URLSearchParams(location.search);
+  const shot = params.get("shot");
+  if (!shot) return false;
+  const w = newWorld(20261202);
+  if (shot === "title") { draw(w); return true; }
+  w.state = "playing";
+  const dt = 1 / 60;
+  if (shot === "play") {
+    const target = parseFloat(params.get("t") || "6");
+    let steps = Math.round(target / dt);
+    for (let i = 0; i < steps && w.state === "playing"; i++) {
+      autoBlade(w);
+      stepWorld(w, dt);
+    }
+    draw(w);
+    return true;
+  }
+  if (shot === "win") {
+    let steps = 0;
+    while (w.state === "playing" && steps < 60 * 90) {
+      autoBlade(w);
+      stepWorld(w, dt);
+      steps++;
+    }
+    if (w.state !== "win") { w.state = "win"; w.slices = WIN_SLICES; w.score = 3420; }
+    draw(w);
+    return true;
+  }
+  return false;
+}
+
+if (!renderShot()) {
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>

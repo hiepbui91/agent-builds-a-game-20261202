@@ -1,0 +1,13 @@
+kit/
+kit.tar.gz
+kit.json
+competition.json
+me.json
+playcode*.json
+press-manifest.json
+press-llms.txt
+makefun-card-16x9-transparent.webm
+JetBrainsMono-Bold.ttf
+out/
+*.mp4
+!agent-game-video.mp4
